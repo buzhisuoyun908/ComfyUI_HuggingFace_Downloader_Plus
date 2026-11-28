@@ -4144,6 +4144,15 @@ def setup(app_or_server):
             with download_status_lock:
                 current = dict(download_status.get(did, {}))
             current_status = str(current.get("status") or "").strip().lower()
+            payload = current.get("retry_payload") or {}
+            if current_status == "downloading" and (
+                payload.get("download_mode") == "folder" or payload.get("hf_repo")
+                or _is_supported_hf_link(payload.get("url"))
+            ):
+                set_paused(did, True)
+                _set_download_status(did, {"status": "paused", "phase": "paused", "speed_bps": 0})
+                paused_ids.append(did)
+                continue
             if current_status == "paused":
                 paused_ids.append(did)
                 continue
@@ -4197,6 +4206,13 @@ def setup(app_or_server):
             info = status_snapshot.get(did) or {}
             st = str(info.get("status") or "").strip().lower()
             if st not in ("paused", "pausing"):
+                continue
+            if is_paused(did):
+                set_paused(did, False)
+                _set_download_status(did, {"status": "downloading", "phase": "downloading"})
+                resumed_ids.append(did)
+                continue
+            if st == "pausing":
                 continue
             _clear_pause_request(did)
             _clear_cancel_request(did)
@@ -4892,19 +4908,11 @@ def setup(app_or_server):
         action = data.get("action")
         if action not in ("pause", "resume"):
             return web.json_response({"error": "Invalid action"}, status=400)
-        with download_status_lock:
-            info = dict(download_status.get(task_id, {}))
-        if not info.get("pausable"):
-            return web.json_response({"error": "Selected download engine does not support pause/resume"}, status=409)
-        if info.get("status") not in ("queued", "downloading", "paused"):
-            return web.json_response({"error": "Task is not downloading or queued"}, status=409)
-        paused = action == "pause"
-        set_paused(task_id, paused)
-        with download_queue_lock:
-            queued = any(item["download_id"] == task_id for item in download_queue)
-        _set_download_status(task_id, {"status": "paused" if paused else ("queued" if queued else "downloading"),
-                                      "pausable": True, "speed_bps": 0, "updated_at": time.time()})
-        return web.json_response({"status": "ok"})
+        class TaskRequest:
+            async def json(self):
+                return {"download_id": task_id}
+        handler = pause_download if action == "pause" else resume_download
+        return await handler(TaskRequest())
 
     async def model_explorer_download_proxy(request):
         # Reuse the existing queue-based downloader contract.
