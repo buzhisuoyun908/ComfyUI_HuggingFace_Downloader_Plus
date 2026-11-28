@@ -17,6 +17,8 @@ def parse_link(link: str) -> dict:
         path_parts = [unquote(p) for p in link.strip("/").split("/")]
 
     result = {}
+    if parsed_url.hostname == "hf-mirror.com":
+        result["endpoint"] = "https://hf-mirror.com"
     if len(path_parts) >= 2:
         result["repo"] = f"{path_parts[0]}/{path_parts[1]}"
     else:

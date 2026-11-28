@@ -16,6 +16,7 @@ app.registerExtension({
 
         const RUNNING_STATUSES = new Set([
             "queued",
+            "paused",
             "downloading",
             "uploading",
             "copying",
@@ -47,6 +48,7 @@ app.registerExtension({
         ]);
         const CAN_CANCEL_STATUSES = new Set([
             "queued",
+            "paused",
             "downloading",
             "uploading",
             "copying",

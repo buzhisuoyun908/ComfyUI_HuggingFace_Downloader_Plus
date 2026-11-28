@@ -37,6 +37,8 @@ from . import model_discovery
 from .model_discovery import process_workflow_for_missing_models, SearchCancelledException
 from .downloader import (
     run_download,
+    use_go_downloader,
+    go_download,
     run_download_folder,
     run_download_url,
     get_remote_file_metadata,
@@ -57,6 +59,7 @@ from .civitai_client import (
     search_civitai_variants,
     strip_token_from_url,
 )
+from .task_control import bind_task, set_paused, is_paused, clear_task
 from .parse_link import parse_link
 try:
     import folder_paths
@@ -712,7 +715,7 @@ def _find_existing_active_download(destination_key: str) -> dict | None:
             continue
         return {
             "download_id": download_id,
-            "status": "queued",
+            "status": "queued", "pausable": True,
             "filename": item.get("filename"),
         }
 
@@ -870,7 +873,7 @@ def _is_huggingface_url(url: str | None) -> bool:
     except Exception:
         return False
     host = (parsed.netloc or "").lower()
-    return host == HUGGINGFACE_HOST
+    return host in (HUGGINGFACE_HOST, "hf-mirror.com")
 
 def _is_supported_hf_link(value: str | None) -> bool:
     if _is_huggingface_url(value):
@@ -969,6 +972,11 @@ def _build_parsed_download_info(model: dict) -> dict:
         subfolder = os.path.dirname(hf_path).replace("\\", "/")
         file_name = os.path.basename(hf_path)
         parsed = {"repo": hf_repo, "file": file_name}
+        candidate_url = str(model.get("url") or "")
+        if _is_huggingface_url(candidate_url):
+            parsed["revision"] = parse_link(candidate_url).get("revision")
+        if urlparse(candidate_url).hostname == "hf-mirror.com":
+            parsed["endpoint"] = "https://hf-mirror.com"
         if subfolder and subfolder != ".":
             parsed["subfolder"] = subfolder
         return parsed
@@ -2154,13 +2162,17 @@ def _find_model_library_asset_for_downloaded_file(path: str) -> dict | None:
             return asset
     return None
 
-def _download_worker():
+def _download_worker(worker_index=0):
     global download_worker_running
     while download_worker_running:
         item = None
         with download_queue_lock:
-            if download_queue:
-                item = download_queue.pop(0)
+            limit = max(1, min(8, int(_read_settings_dict().get("downloader.parallel_tasks", 3))))
+            if worker_index < limit:
+                for index, candidate in enumerate(download_queue):
+                    if not is_paused(candidate["download_id"]):
+                        item = download_queue.pop(index)
+                        break
         if item:
             _touch_queue_activity()
 
@@ -2215,6 +2227,7 @@ def _download_worker():
             continue
 
         download_id = item["download_id"]
+        bind_task(download_id, item.get("destination_key") or item.get("folder", ""))
         if _is_cancel_requested(download_id):
             _set_download_status(download_id, {
                 "status": "cancelled",
@@ -2249,7 +2262,8 @@ def _download_worker():
                     last_segment=folder_info["last_segment"],
                     sync=True,
                     status_cb=folder_status_cb,
-                    cancel_check=lambda: _should_stop_download(download_id),
+                    progress_cb=lambda fields: _set_download_status(download_id, fields),
+                    cancel_check=lambda: _is_cancel_requested(download_id),
                 )
                 if _is_pause_requested(download_id) and not _is_cancel_requested(download_id):
                     _mark_download_paused(download_id, item)
@@ -2314,7 +2328,8 @@ def _download_worker():
                     phase_lower = phase_text.lower()
                     status_value = "downloading" if phase_lower not in ("finalizing", "cancelling") else phase_lower
                     _set_download_status(download_id, {
-                        "status": status_value,
+                        "status": data.get("status", status_value),
+                        "pausable": data.get("pausable", False),
                         "downloaded_bytes": data.get("downloaded_bytes", 0),
                         "total_bytes": data.get("total_bytes"),
                         "speed_bps": data.get("speed_bps"),
@@ -2410,7 +2425,8 @@ def _download_worker():
                 parsed["repo"],
                 remote_filename,
                 revision=parsed.get("revision"),
-                token=token or None
+                token=token or None,
+                endpoint=parsed.get("endpoint"),
             )
             _set_download_status(download_id, {
                 "status": "downloading",
@@ -2552,7 +2568,7 @@ def _download_worker():
                 except Exception:
                     return
 
-            if etag:
+            if etag and not (True):
                 stop_event = threading.Event()
                 blob_path, incomplete_path = get_blob_paths(parsed["repo"], etag)
                 threading.Thread(
@@ -2560,6 +2576,11 @@ def _download_worker():
                     args=(stop_event, download_id, expected_size, blob_path, incomplete_path, remote_filename, VERIFY_AFTER_QUEUE),
                     daemon=True
                 ).start()
+
+            def download_progress_cb(payload):
+                _set_download_status(download_id, {
+                    **payload, "updated_at": time.time()
+                })
 
             def status_cb(phase: str):
                 if _should_stop_download(download_id):
@@ -2579,7 +2600,8 @@ def _download_worker():
                     return_info=True,
                     target_filename=item.get("target_filename"),
                     status_cb=status_cb,
-                    cancel_check=lambda: _should_stop_download(download_id),
+                    progress_cb=download_progress_cb,
+                    cancel_check=lambda: _is_cancel_requested(download_id),
                 )
                 if _is_pause_requested(download_id) and not _is_cancel_requested(download_id):
                     _mark_download_paused(download_id, item)
@@ -2624,7 +2646,8 @@ def _download_worker():
                     overwrite=overwrite,
                     target_filename=item.get("target_filename"),
                     status_cb=status_cb,
-                    cancel_check=lambda: _should_stop_download(download_id),
+                    progress_cb=download_progress_cb,
+                    cancel_check=lambda: _is_cancel_requested(download_id),
                 )
                 if _is_pause_requested(download_id) and not _is_cancel_requested(download_id):
                     _mark_download_paused(download_id, item)
@@ -2675,15 +2698,20 @@ def _download_worker():
                 pass
             _set_download_status(download_id, failure_fields)
         finally:
+            clear_task(download_id)
             if stop_event:
                 stop_event.set()
 
+_download_worker_lock = threading.Lock()
+
 def _start_download_worker():
     global download_worker_running
-    if download_worker_running:
-        return
-    download_worker_running = True
-    threading.Thread(target=_download_worker, daemon=True).start()
+    with _download_worker_lock:
+        if download_worker_running:
+            return
+        download_worker_running = True
+        for index in range(8):
+            threading.Thread(target=_download_worker, args=(index,), daemon=True).start()
 
 def _get_cached_model_subfolders() -> list:
     now = time.time()
@@ -3403,14 +3431,22 @@ def _cleanup_orphaned_download_files():
         print(f"[DEBUG] Startup orphan cleanup failed: {e}")
 
 
+_download_persist_lock = threading.Lock()
+
+
 def _persist_download_state():
+    with _download_persist_lock:
+        _persist_download_state_unlocked()
+
+
+def _persist_download_state_unlocked():
     """Save active (non-terminal) downloads to disk for crash recovery."""
     try:
         with download_status_lock:
             active_items = []
             for did, info in download_status.items():
                 status = str(info.get("status") or "").strip().lower()
-                if status in ("queued", "downloading", "paused", "pausing", "copying", "cleaning_cache", "finalizing"):
+                if status in ("interrupted", "paused", "queued", "downloading", "copying", "cleaning_cache", "finalizing"):
                     active_items.append({
                         "download_id": did,
                         "retry_payload": info.get("retry_payload"),
@@ -3457,8 +3493,9 @@ def _load_interrupted_downloads():
         with download_status_lock:
             for item in items:
                 old_id = item.get("download_id", "")
-                new_id = f"resumed_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
-                download_status[new_id] = {
+                if not re.fullmatch(r"(?:dl|resumed)_[0-9]+_[a-f0-9]{8}", old_id):
+                    continue
+                download_status[old_id] = {
                     "status": "interrupted",
                     "filename": item.get("filename", ""),
                     "display_name": item.get("display_name", ""),
@@ -3473,11 +3510,6 @@ def _load_interrupted_downloads():
         print(f"[DEBUG] Loaded {len(items)} interrupted download(s) from previous session")
     except Exception as e:
         print(f"[DEBUG] Failed to load interrupted downloads: {e}")
-    finally:
-        try:
-            os.remove(DOWNLOAD_STATE_PATH)
-        except Exception:
-            pass
 
 
 def _run_startup_recovery():
@@ -3971,6 +4003,7 @@ def setup(app_or_server):
 
         current_status = current.get("status")
         if current_status in ("cancelled", "failed", "completed"):
+            go_download.cleanup(download_id)
             _clear_cancel_request(download_id)
             return str(current_status)
 
@@ -4794,6 +4827,7 @@ def setup(app_or_server):
             else:
                 to_remove = []
             for did in to_remove:
+                go_download.cleanup(did)
                 download_status.pop(did, None)
                 dismissed.append(did)
         # Clean up the state file if no interrupted items remain
@@ -4825,7 +4859,7 @@ def setup(app_or_server):
                     download_status.pop(did, None)
         queued_ids = []
         for old_id, payload in to_resume:
-            new_id = f"dl_{int(time.time() * 1000)}_{uuid.uuid4().hex[:8]}"
+            new_id = old_id
             item = dict(payload)
             item["download_id"] = new_id
             item["filename"] = item.get("filename") or item.get("display_name") or "download"
@@ -4838,7 +4872,7 @@ def setup(app_or_server):
             with download_queue_lock:
                 download_queue.append(item)
             _set_download_status(new_id, {
-                "status": "queued",
+                "status": "queued", "pausable": True,
                 "filename": item["filename"],
                 "display_name": item["display_name"],
                 "folder": item["folder"],
@@ -4851,6 +4885,26 @@ def setup(app_or_server):
         if queued_ids:
             _start_download_worker()
         return web.json_response({"queued": queued_ids})
+
+    async def control_download_task(request):
+        data = await request.json()
+        task_id = str(data.get("download_id", ""))
+        action = data.get("action")
+        if action not in ("pause", "resume"):
+            return web.json_response({"error": "Invalid action"}, status=400)
+        with download_status_lock:
+            info = dict(download_status.get(task_id, {}))
+        if not info.get("pausable"):
+            return web.json_response({"error": "Selected download engine does not support pause/resume"}, status=409)
+        if info.get("status") not in ("queued", "downloading", "paused"):
+            return web.json_response({"error": "Task is not downloading or queued"}, status=409)
+        paused = action == "pause"
+        set_paused(task_id, paused)
+        with download_queue_lock:
+            queued = any(item["download_id"] == task_id for item in download_queue)
+        _set_download_status(task_id, {"status": "paused" if paused else ("queued" if queued else "downloading"),
+                                      "pausable": True, "speed_bps": 0, "updated_at": time.time()})
+        return web.json_response({"status": "ok"})
 
     async def model_explorer_download_proxy(request):
         # Reuse the existing queue-based downloader contract.
@@ -4903,6 +4957,42 @@ def setup(app_or_server):
         payload, status = await asyncio.to_thread(_sync_resolve_model_url, data if isinstance(data, dict) else {})
         return web.json_response(payload, status=status)
 
+    from .repo_browser import browse
+    from . import go_dashboard
+    _safe_add_route("POST", "/hf_downloader/dashboard_control", go_dashboard.control)
+    async def dashboard_proxy(request):
+        async def managed_action(task_id, action):
+            class TaskRequest:
+                async def json(self):
+                    return {"download_id": task_id, "action": action}
+            if action == "cancel":
+                return await cancel_download(TaskRequest())
+            with download_status_lock:
+                status = download_status.get(task_id, {}).get("status")
+            if status == "interrupted":
+                if action == "resume":
+                    return await resume_interrupted(TaskRequest())
+                if action == "dismiss":
+                    return await dismiss_interrupted(TaskRequest())
+            if action in ("pause", "resume"):
+                return await control_download_task(TaskRequest())
+            with download_status_lock:
+                status = download_status.get(task_id, {}).get("status")
+                if status not in ("completed", "failed", "cancelled"):
+                    return web.json_response({"error": "Task is still active"}, status=409)
+                go_download.cleanup(task_id)
+                download_status.pop(task_id, None)
+            return web.json_response({"success": True})
+
+        def managed_jobs():
+            with download_status_lock:
+                return go_dashboard.managed_jobs(dict(download_status))
+
+        return await go_dashboard.proxy(request, managed_jobs, managed_action)
+
+    for method in ("GET", "POST", "DELETE"):
+        _safe_add_route(method, go_dashboard.PREFIX + "/{tail:.*}", dashboard_proxy)
+    _safe_add_route("POST", "/hf_downloader/repository", browse)
     _safe_add_route("POST", "/restart", restart)
     _safe_add_route("POST", "/api/resolve_model_url", resolve_model_url_endpoint)
     _safe_add_route("POST", "/api/hf_downloader/resolve_model_url", resolve_model_url_endpoint)
@@ -4910,6 +5000,7 @@ def setup(app_or_server):
     _safe_add_route("POST", "/hf_check_access", hf_check_access)
     _safe_add_route("POST", "/api/model_explorer/download", model_explorer_download_proxy)
     _safe_add_route("POST", "/api/hf_downloader/model_explorer/download", model_explorer_download_proxy)
+    _safe_add_route("POST", "/hf_downloader/task_control", control_download_task)
     _safe_add_route("POST", "/cancel_download", cancel_download)
     _safe_add_route("POST", "/pause_download", pause_download)
     _safe_add_route("POST", "/resume_download", resume_download)

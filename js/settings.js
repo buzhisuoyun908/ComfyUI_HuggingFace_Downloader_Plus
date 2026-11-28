@@ -4,6 +4,21 @@ app.registerExtension({
   name: "ComfyUI_HuggingFace_Downloader",
   settings: [
     {
+      id: "downloader.go_connections",
+      name: "Connections per file",
+      category: ["Hugging Face Download & Backup", "Downloads", "Connections per file"],
+      type: "number", defaultValue: 4,
+      attrs: { min: 1, max: 16, step: 1 },
+    },
+    {
+      id: "downloader.parallel_tasks",
+      name: "Parallel download tasks",
+      category: ["Hugging Face Download & Backup", "Downloads", "Parallel download tasks"],
+      type: "number", defaultValue: 3,
+      attrs: { min: 1, max: 8, step: 1 },
+      tooltip: "Maximum simultaneous ComfyUI download tasks. Changes apply as workers become available. Paused tasks retain a queue slot.",
+    },
+    {
       id: "downloader.hf_token",
       category: ["Hugging Face Download & Backup", "Tokens", "Hugging Face Token"],
       name: "Hugging Face Token",

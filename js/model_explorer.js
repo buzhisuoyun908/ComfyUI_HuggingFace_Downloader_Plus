@@ -1,3 +1,4 @@
+import { toMirrorUrl } from "./mirror_links.js";
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 import { showUnifiedImportModelDialog } from "./import_model_dialog.js";
@@ -1443,7 +1444,7 @@ class ModelExplorerDialog {
             #hf-model-explorer-dialog .hf-me-meta {
                 margin-left: auto;
                 display: grid;
-                grid-template-columns: minmax(0, 1fr) calc(36px + 36px + 6.5rem + 12px);
+                grid-template-columns: minmax(0, 1fr) max-content;
                 align-items: center;
                 gap: 10px;
                 min-width: 0;
@@ -1488,12 +1489,14 @@ class ModelExplorerDialog {
                 align-items: center;
                 justify-content: flex-end;
                 gap: 6px;
-                align-self: center;
-                width: calc(36px + 36px + 6.5rem + 12px);
-                min-width: calc(36px + 36px + 6.5rem + 12px);
-                max-width: calc(36px + 36px + 6.5rem + 12px);
+                align-self: stretch;
+                width: auto;
+                min-width: 0;
+                max-width: 100%;
+                flex-wrap: wrap;
             }
-            #hf-model-explorer-dialog .hf-me-action-btn {
+            #hf-model-explorer-dialog .hf-me-action-btn,
+            .hf-me-hfsearch-overlay .hf-me-action-btn {
                 position: relative;
                 display: inline-flex;
                 align-items: center;
@@ -1514,6 +1517,29 @@ class ModelExplorerDialog {
                 line-height: 20px;
                 font-family: var(--font-inter, "Inter", sans-serif);
                 transition: background-color 150ms ease, opacity 150ms ease;
+            }
+            #hf-model-explorer-dialog .hf-me-row {
+                flex-wrap: wrap;
+                gap: 8px;
+            }
+            #hf-model-explorer-dialog .hf-me-main {
+                flex: 1 1 16rem;
+            }
+            #hf-model-explorer-dialog .hf-me-meta {
+                display: flex;
+                flex-wrap: wrap;
+                justify-content: flex-end;
+                flex: 1 1 auto;
+                max-width: 100%;
+            }
+            #hf-model-explorer-dialog .hf-me-tags {
+                flex-wrap: wrap;
+            }
+            .hf-me-hfsearch-row {
+                flex-wrap: wrap;
+            }
+            .hf-me-hfsearch-row .hf-me-hfsearch-meta {
+                flex: 1 1 16rem;
             }
             #hf-model-explorer-dialog .hf-me-action-btn i {
                 line-height: 1;
@@ -1651,6 +1677,10 @@ class ModelExplorerDialog {
                     justify-content: flex-start;
                     width: 100%;
                     flex-wrap: nowrap;
+                }
+                #hf-model-explorer-dialog .hf-me-row {
+                    min-height: 40px;
+                    height: auto;
                 }
                 #hf-model-explorer-dialog .hf-me-main {
                     flex: 1 1 auto;
@@ -2491,6 +2521,9 @@ class ModelExplorerDialog {
                     <i class="icon-[lucide--download] size-3.5" aria-hidden="true"></i>
                     <span>Download</span>
                 </button>
+                <button class="hf-me-action-btn p-button p-component hf-me-action-btn--secondary" data-action="download-mirror" data-key="${variantKey}">
+                    <span>Download from mirror</span>
+                </button>
               `;
 
         return `
@@ -2608,8 +2641,8 @@ class ModelExplorerDialog {
                 const key = button.getAttribute("data-key");
                 const pair = this.findVariantByKey(key);
                 if (!pair) return;
-                if (action === "download") {
-                    await this.downloadVariant(pair.group, pair.variant, button);
+                if (action === "download" || action === "download-mirror") {
+                    await this.downloadVariant(pair.group, pair.variant, button, action === "download-mirror");
                 } else if (action === "use") {
                     await this.useVariant(pair.group, pair.variant, button);
                 } else if (action === "delete") {
@@ -2621,7 +2654,7 @@ class ModelExplorerDialog {
         });
     }
 
-    async downloadVariant(group, variant, button) {
+    async downloadVariant(group, variant, button, useMirror = false) {
         if (!variant?.url) {
             showToast({ severity: "warn", summary: "No URL", detail: "This model variant has no downloadable URL." });
             return;
@@ -2634,6 +2667,7 @@ class ModelExplorerDialog {
                     filename: variant.filename,
                     target_filename: variant.filename,
                     url: variant.url,
+                    url: useMirror ? toMirrorUrl(variant.url) : variant.url,
                     folder: variant.directory || group.category,
                     ...(variant.content_length ? { expected_size: variant.content_length } : {}),
                 },
@@ -2646,7 +2680,7 @@ class ModelExplorerDialog {
         });
         if (!resp.ok) {
             button.disabled = false;
-            button.textContent = "Download";
+            button.textContent = useMirror ? "Download from mirror" : "Download";
             showToast({ severity: "error", summary: "Queue failed", detail: `HTTP ${resp.status}` });
             return;
         }

@@ -15,8 +15,13 @@ import urllib.parse
 import urllib.request
 from typing import Optional, Tuple, Callable
 
+from .task_control import _context
+from . import go_download
+
 from .file_manager import resolve_target_dir, is_path_within_allowed_roots, sanitize_rel_folder
 
+
+from huggingface_hub import constants as hf_constants
 
 from huggingface_hub import (
     HfApi,
@@ -456,13 +461,25 @@ def _extract_lfs_value(lfs, key: str):
     return getattr(lfs, key, None)
 
 
+def use_go_downloader():
+    return True
+
+
+def _download_endpoint(parsed_data=None) -> str:
+    if parsed_data and parsed_data.get("endpoint") == "https://hf-mirror.com":
+        return "https://hf-mirror.com"
+    return "https://huggingface.co"
+
+
 def get_remote_file_metadata(repo_id: str,
                              remote_filename: str,
                              revision: str = None,
-                             token: str = None) -> Tuple[Optional[int], Optional[str], Optional[str]]:
+                             token: str = None,
+                             endpoint: str = None) -> Tuple[Optional[int], Optional[str], Optional[str]]:
     try:
-        api = HfApi()
-        info = api.model_info(repo_id, revision=revision, token=token, files_metadata=True)
+        api = HfApi(endpoint=_download_endpoint({"endpoint": endpoint}))
+        safe_token = False if endpoint == "https://hf-mirror.com" else token
+        info = api.model_info(repo_id, revision=revision, token=safe_token, files_metadata=True, timeout=15)
         siblings = getattr(info, "siblings", []) or []
         for sibling in siblings:
             if getattr(sibling, "rfilename", None) != remote_filename:
@@ -870,7 +887,8 @@ def run_download(parsed_data: dict,
                  return_info: bool = False,
                  target_filename: Optional[str] = None,
                  status_cb: Optional[Callable[[str], None]] = None,
-                 cancel_check: Optional[Callable[[], bool]] = None) -> tuple:
+                 cancel_check: Optional[Callable[[], bool]] = None,
+                 progress_cb: Optional[Callable[[dict], None]] = None) -> tuple:
     """
     Downloads a single file from Hugging Face Hub and moves it to models/<final_folder>
     (a rename when the HF cache is on the same drive, otherwise a copy), then removes its
@@ -898,13 +916,16 @@ def run_download(parsed_data: dict,
             parsed_data["repo"],
             remote_filename,
             revision=parsed_data.get("revision"),
-            token=token or None
+            token=token or None,
+            endpoint=parsed_data.get("endpoint"),
         )
         metadata_loaded = True
         return expected_size, expected_sha
 
     dest_path = ""
     copy_tmp_path = ""
+    managed_stage = None
+    published = False
     try:
         target_dir = resolve_target_dir(final_folder)
         os.makedirs(target_dir, exist_ok=True)
@@ -947,173 +968,11 @@ def run_download(parsed_data: dict,
             ensure_remote_metadata()
 
         def run_file_download_with_cancel(download_kwargs: dict) -> str:
-            # We try to run the download in two configurations:
-            # 1. First with Xet enabled (xet_flag="1"). This is required for Xet-backed repos (e.g. black-forest-labs/FLUX.2-klein-9b-fp8)
-            #    because cas-bridge.xethub.hf.co blocks standard HTTP downloads without the Xet client authentication flow.
-            # 2. If that fails, we retry with Xet disabled (xet_flag="0") as a fallback to handle normal repos and fine-grained token issues.
-
-            comfy_temp = os.path.join(os.getcwd(), "temp")
-            os.makedirs(comfy_temp, exist_ok=True)
-            repo_id = str(download_kwargs.get("repo_id") or "").strip()
-            if repo_id:
-                cleanup_repo_locks(repo_id)
-
-            def _stream_response_to_file(response, dest_file: str) -> None:
-                with open(dest_file, "wb") as f:
-                    while True:
-                        if cancel_check and cancel_check():
-                            raise InterruptedError("Download cancelled")
-                        chunk = response.read(8 * 1024 * 1024)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-
-            def _run_download_attempt(kwargs: dict, use_xet: bool) -> dict:
-                if cancel_check and cancel_check():
-                    raise InterruptedError("Download cancelled")
-
-                if use_xet:
-                    _configure_xet_concurrency()
-                    os.environ["HF_HUB_DISABLE_XET"] = "0"
-                    os.environ["HF_HUB_ENABLE_HF_XET"] = "1"
-                else:
-                    os.environ["HF_HUB_DISABLE_XET"] = "1"
-                    os.environ["HF_HUB_ENABLE_HF_XET"] = "0"
-
-                try:
-                    # Stage 1: huggingface_hub download with token
-                    path = hf_hub_download(**kwargs)
-                    return {"ok": True, "path": path}
-                except Exception as e1:
-                    if cancel_check and cancel_check():
-                        raise InterruptedError("Download cancelled")
-                    err1_low = str(e1).lower()
-                    is_gated1 = any(
-                        m in err1_low
-                        for m in [
-                            "gated",
-                            "restricted",
-                            "authorized list",
-                            "ask for access",
-                            "request access",
-                            "agreement",
-                            "terms",
-                            "conditions",
-                            "403",
-                        ]
-                    )
-                    if is_gated1:
-                        return {"ok": False, "error": str(e1)}
-
-                    try:
-                        if cancel_check and cancel_check():
-                            raise InterruptedError("Download cancelled")
-                        # Stage 2: huggingface_hub download without token (handles restricted fine-grained tokens on public repos)
-                        no_tok_kwargs = kwargs.copy()
-                        no_tok_kwargs["token"] = False
-                        path = hf_hub_download(**no_tok_kwargs)
-                        return {"ok": True, "path": path}
-                    except Exception as e2:
-                        if cancel_check and cancel_check():
-                            raise InterruptedError("Download cancelled")
-                        repo_id_kw = kwargs.get("repo_id")
-                        filename = kwargs.get("filename")
-                        revision = kwargs.get("revision") or "main"
-                        tok = kwargs.get("token")
-                        url = f"https://huggingface.co/{repo_id_kw}/resolve/{revision}/{filename}"
-                        ua = (
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-                        )
-
-                        class NoAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
-                            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                                new_req = urllib.request.Request(newurl)
-                                new_req.add_header("User-Agent", ua)
-                                return new_req
-
-                        opener = urllib.request.build_opener(NoAuthRedirectHandler)
-                        dest_file = os.path.join(comfy_temp, os.path.basename(str(filename or "download.bin")))
-                        try:
-                            if cancel_check and cancel_check():
-                                raise InterruptedError("Download cancelled")
-                            # Stage 3: manual redirect download with token
-                            req = urllib.request.Request(url)
-                            req.add_header("User-Agent", ua)
-                            if tok:
-                                req.add_header("Authorization", f"Bearer {tok}")
-                            with opener.open(req, timeout=60) as response:
-                                _stream_response_to_file(response, dest_file)
-                            return {"ok": True, "path": dest_file}
-                        except InterruptedError:
-                            _safe_remove(dest_file)
-                            raise
-                        except Exception as e3:
-                            if cancel_check and cancel_check():
-                                _safe_remove(dest_file)
-                                raise InterruptedError("Download cancelled")
-                            try:
-                                # Stage 4: manual redirect download without token
-                                req = urllib.request.Request(url)
-                                req.add_header("User-Agent", ua)
-                                with opener.open(req, timeout=60) as response:
-                                    _stream_response_to_file(response, dest_file)
-                                return {"ok": True, "path": dest_file}
-                            except InterruptedError:
-                                _safe_remove(dest_file)
-                                raise
-                            except Exception as e4:
-                                _safe_remove(dest_file)
-                                return {
-                                    "ok": False,
-                                    "error": f"All download stages failed. Stage 1: {e1}. Stage 2: {e2}. Stage 3: {e3}. Stage 4: {e4}",
-                                }
-
-            last_error = "Unknown error"
-            for xet_flag in ["1", "0"]:
-                if cancel_check and cancel_check():
-                    abort_hf_transfer()
-                    if repo_id:
-                        cleanup_repo_locks(repo_id)
-                    raise InterruptedError("Download cancelled")
-
-                attempt_result = {}
-
-                def _worker(flag=xet_flag):
-                    try:
-                        attempt_result.update(_run_download_attempt(download_kwargs, flag == "1"))
-                    except InterruptedError as ie:
-                        attempt_result.update({"ok": False, "cancelled": True, "error": str(ie)})
-                    except Exception as exc:
-                        if cancel_check and cancel_check():
-                            attempt_result.update({"ok": False, "cancelled": True, "error": "Download cancelled"})
-                        else:
-                            attempt_result.update({"ok": False, "error": str(exc)})
-
-                worker_thread = threading.Thread(target=_worker, daemon=True)
-                worker_thread.start()
-
-                while worker_thread.is_alive():
-                    if cancel_check and cancel_check():
-                        abort_hf_transfer()
-                        worker_thread.join(timeout=10.0)
-                        if repo_id:
-                            cleanup_repo_locks(repo_id)
-                        raise InterruptedError("Download cancelled")
-                    time.sleep(0.1)
-
-                if attempt_result.get("cancelled") or (cancel_check and cancel_check()):
-                    abort_hf_transfer()
-                    if repo_id:
-                        cleanup_repo_locks(repo_id)
-                    raise InterruptedError("Download cancelled")
-
-                if attempt_result.get("ok"):
-                    return str(attempt_result.get("path") or "")
-
-                last_error = attempt_result.get("error") or "Unknown download error"
-
-            raise RuntimeError(last_error)
+            nonlocal managed_stage
+            root = go_download.transfer(parsed_data, token, _load_comfy_settings_dict(),
+                                        progress_cb, cancel_check, file=remote_filename)
+            managed_stage = root.parents[2]
+            return str(root / remote_filename)
 
         download_start = time.time()
         file_path_in_cache = run_file_download_with_cancel({
@@ -1140,6 +999,7 @@ def run_download(parsed_data: dict,
         source_file = os.path.realpath(file_path_in_cache)
         moved = _move_file_into_place(source_file, copy_tmp_path, cancel_check)
         os.replace(copy_tmp_path, dest_path)
+        published = True
         copy_tmp_path = ""
         if cancel_check and cancel_check():
             raise InterruptedError("Download cancelled")
@@ -1176,9 +1036,10 @@ def run_download(parsed_data: dict,
         abort_hf_transfer()
         if copy_tmp_path:
             _safe_remove(copy_tmp_path)
-        if dest_path and os.path.exists(dest_path):
+        if published and dest_path and os.path.exists(dest_path):
             _safe_remove(dest_path)
-        clear_cache_for_repo(parsed_data.get("repo", ""))
+        if not use_go_downloader():
+            clear_cache_for_repo(parsed_data.get("repo", ""))
         cancel_msg = "Download cancelled"
         print("[DEBUG]", cancel_msg)
         if return_info:
@@ -1190,6 +1051,9 @@ def run_download(parsed_data: dict,
         print("[DEBUG]", error_msg)
         # Raise so ComfyUI shows the standard error dialog, not just console output
         raise RuntimeError(error_msg)
+    finally:
+        if managed_stage is not None:
+            go_download.cleanup(managed_stage.name)
 
 
 def run_download_url(url: str,
@@ -1553,14 +1417,15 @@ def run_download_folder(parsed_data: dict,
                         last_segment: str = "",
                         sync: bool = False,
                         status_cb: Optional[Callable[[str], None]] = None,
-                        cancel_check: Optional[Callable[[], bool]] = None) -> tuple[str, str]:
+                        cancel_check: Optional[Callable[[], bool]] = None,
+                        progress_cb: Optional[Callable[[dict], None]] = None) -> tuple[str, str]:
     """
     Downloads a folder or subfolder from Hugging Face Hub using snapshot_download.
     The result is placed in:
     - models/<final_folder>/<repo_name> if downloading entire repo
     - models/<final_folder>/<last_segment> if downloading specific subfolder
     """
-    token = get_token()
+    token = get_token() if _download_endpoint(parsed_data) == "https://huggingface.co" else False
     print("[DEBUG] run_download_folder started")
     if status_cb:
         status_cb("Resolving folder contents")
@@ -1590,148 +1455,23 @@ def run_download_folder(parsed_data: dict,
         print("[DEBUG]", final_message)
         return (final_message, dest_path) if sync else ("", "")
 
-    comfy_temp = os.path.join(os.getcwd(), "temp")
-    os.makedirs(comfy_temp, exist_ok=True)
-    temp_dir = tempfile.mkdtemp(prefix="hf_dl_", dir=comfy_temp)
-    print("[DEBUG] Temp folder =>", temp_dir)
-
-    file_count = None
+    downloaded = go_download.transfer(parsed_data, token, _load_comfy_settings_dict(),
+                                      progress_cb, cancel_check, directory=remote_subfolder_path)
+    stage = None
     try:
-        repo_files = list_repo_files(
-            parsed_data["repo"],
-            revision=parsed_data.get("revision"),
-            token=token or None
-        )
-        if remote_subfolder_path:
-            prefix = remote_subfolder_path.strip("/") + "/"
-            file_count = sum(1 for item in repo_files if str(item).startswith(prefix))
-        else:
-            file_count = len(repo_files)
-    except Exception as e:
-        print(f"[DEBUG] Could not count repository files: {e}")
-
-    if status_cb:
-        if isinstance(file_count, int) and file_count >= 0:
-            status_cb(f"Fetching {file_count} files")
-        else:
-            status_cb("Fetching files")
-
-    allow_patterns = [f"{remote_subfolder_path}/**"] if remote_subfolder_path else None
-    kwargs = {
-        "repo_id": parsed_data["repo"],
-        "local_dir": temp_dir,
-        "token": token or None
-    }
-    if parsed_data.get("revision"):
-        kwargs["revision"] = parsed_data["revision"]
-    if allow_patterns:
-        kwargs["allow_patterns"] = allow_patterns
-
-    repo_id_snapshot = str(parsed_data.get("repo") or "").strip()
-    if repo_id_snapshot:
-        cleanup_repo_locks(repo_id_snapshot)
-
-    def run_snapshot_with_cancel(download_kwargs: dict) -> str:
-        os.environ["HF_HUB_DISABLE_XET"] = "1"
-        os.environ["HF_HUB_ENABLE_HF_XET"] = "0"
-        attempt_result = {}
-
-        def _worker():
-            try:
-                path = snapshot_download(**download_kwargs)
-                attempt_result.update({"ok": True, "path": path})
-            except InterruptedError as ie:
-                attempt_result.update({"ok": False, "cancelled": True, "error": str(ie)})
-            except Exception as e:
-                if cancel_check and cancel_check():
-                    attempt_result.update({"ok": False, "cancelled": True, "error": "Folder download cancelled"})
-                else:
-                    attempt_result.update({"ok": False, "error": str(e)})
-
-        worker_thread = threading.Thread(target=_worker, daemon=True)
-        worker_thread.start()
-
-        while worker_thread.is_alive():
-            if cancel_check and cancel_check():
-                abort_hf_transfer()
-                worker_thread.join(timeout=3.0)
-                if repo_id_snapshot:
-                    cleanup_repo_locks(repo_id_snapshot)
-                raise InterruptedError("Folder download cancelled")
-            time.sleep(0.1)
-
-        if attempt_result.get("cancelled") or (cancel_check and cancel_check()):
-            abort_hf_transfer()
-            if repo_id_snapshot:
-                cleanup_repo_locks(repo_id_snapshot)
-            raise InterruptedError("Folder download cancelled")
-
-        if attempt_result.get("ok"):
-            return str(attempt_result.get("path") or temp_dir)
-
-        error = attempt_result.get("error") or "snapshot_download failed."
-        raise RuntimeError(error)
-
-    start_time = time.time()
-    stage_dir = tempfile.mkdtemp(prefix="hf_stage_", dir=base_dir)
-    downloaded_folder = ""
-    try:
-        if status_cb:
-            status_cb("Downloading files")
-        downloaded_folder = run_snapshot_with_cancel(kwargs)
-        print("[DEBUG] snapshot_download =>", downloaded_folder)
-
-        source_folder = traverse_subfolders(downloaded_folder, remote_subfolder_path.split("/")) \
-            if remote_subfolder_path else downloaded_folder
-        if not os.path.isdir(source_folder):
-            raise RuntimeError("Downloaded folder path not found.")
-
-        if status_cb:
-            status_cb("Copying files")
-        for item in os.listdir(source_folder):
-            if item == ".cache":
-                continue
-            if cancel_check and cancel_check():
-                raise InterruptedError("Folder download cancelled")
-            src_item = os.path.join(source_folder, item)
-            dst_item = os.path.join(stage_dir, item)
-            shutil.move(src_item, dst_item)
-
+        source = downloaded / remote_subfolder_path
+        stage = tempfile.mkdtemp(prefix=".hf-stage-", dir=base_dir)
+        shutil.rmtree(stage)
+        shutil.move(source, stage)
         if cancel_check and cancel_check():
             raise InterruptedError("Folder download cancelled")
-
-        if os.path.exists(dest_path):
-            shutil.rmtree(dest_path, ignore_errors=True)
-        os.replace(stage_dir, dest_path)
-        stage_dir = ""
-    except InterruptedError:
-        abort_hf_transfer()
-        clear_cache_for_repo(parsed_data.get("repo", ""))
-        cancel_msg = "Folder download cancelled"
-        print("[DEBUG]", cancel_msg)
-        return (cancel_msg, "") if sync else ("", "")
-    except Exception as e:
-        print(f"[DEBUG] Download folder exception (raw): {e}")
-        err = format_download_error(e, parsed_data.get("repo", ""), token)
-        print("[DEBUG]", err)
-        return (err, "") if sync else ("", "")
+        os.replace(stage, dest_path)
+        return (f"Folder downloaded: {os.path.basename(dest_path)}", dest_path) if sync else ("", "")
     finally:
-        if stage_dir and os.path.isdir(stage_dir):
-            shutil.rmtree(stage_dir, ignore_errors=True)
-        shutil.rmtree(temp_dir, ignore_errors=True)
-        print("[DEBUG] Removed temp folder:", temp_dir)
+        if stage and os.path.isdir(stage):
+            shutil.rmtree(stage)
+        go_download.cleanup(downloaded.parents[2].name)
 
-    elapsed = time.time() - start_time
-    fsz = folder_size(dest_path)
-    fgb = fsz / (1024 ** 3)
-    final_message = f"Folder downloaded: {os.path.basename(dest_path)} | {fgb:.3f} GB in {elapsed:.1f}s"
-    print("[DEBUG]", final_message)
-
-    if status_cb:
-        status_cb("Finalizing")
-    clear_cache_for_path(downloaded_folder)
-
-    return (final_message, dest_path) if sync else ("", "")
 
 
 def scan_repo_root(repo_id: str, token: str = None) -> tuple[list[str], list[str]]:
@@ -1740,7 +1480,7 @@ def scan_repo_root(repo_id: str, token: str = None) -> tuple[list[str], list[str
     Returns (folders, files) where each is a list of names found at root level.
     """
     try:
-        all_files = list_repo_files(repo_id, token=token)
+        all_files = HfApi(endpoint=_download_endpoint()).list_repo_files(repo_id, token=token)
         folders = set()
         root_files = set()
         
@@ -1865,11 +1605,11 @@ def merge_and_update_yaml(repo_id: str, token: str, local_snapshot: dict, yaml_f
         print("[DEBUG] Starting YAML merge process...")
 
         # Check if the YAML file exists in the repository
-        files = list_repo_files(repo_id, token=token)
+        files = HfApi(endpoint=_download_endpoint()).list_repo_files(repo_id, token=token)
         if yaml_filename in files:
             print(f"[DEBUG] Found existing YAML file: {yaml_filename}")
             # Download the existing YAML file
-            yaml_path = hf_hub_download(repo_id=repo_id, filename=yaml_filename, token=token)
+            yaml_path = hf_hub_download(endpoint=_download_endpoint(), repo_id=repo_id, filename=yaml_filename, token=token)
             with open(yaml_path, "r") as f:
                 existing_data = yaml.safe_load(f)
                 print(f"[DEBUG] Loaded existing data from {yaml_filename}")
@@ -1914,7 +1654,7 @@ def merge_and_update_yaml(repo_id: str, token: str, local_snapshot: dict, yaml_f
         print(f"[DEBUG] Saved updated YAML to: {temp_path}")
 
         # Upload back to repo
-        api = HfApi()
+        api = HfApi(endpoint=_download_endpoint())
         api.upload_file(
             path_or_fileobj=temp_path,
             path_in_repo=yaml_filename,

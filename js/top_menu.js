@@ -208,7 +208,29 @@ const hideMenu = () => {
     syncButtonOpenState();
 };
 
+async function manageDashboard(action) {
+    const tab = action === "start" ? window.open("about:blank", "_blank") : null;
+    if (tab) tab.opener = null;
+    try {
+        const response = await fetch("/hf_downloader/dashboard_control", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ action }),
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error);
+        if (tab) tab.location.href = result.url;
+        else showToast({ severity: "info", summary: result.running ? "Download dashboard running" : "Download backend stopped" });
+    } catch (error) {
+        tab?.close();
+        showToast({ severity: "error", summary: "Download dashboard", detail: error.message });
+    }
+}
+
 const runAction = (name) => {
+    if (name.startsWith("dashboard:")) {
+        void manageDashboard(name.split(":")[1]);
+        return;
+    }
     const actions = getActions();
     const action = actions?.[name];
     if (typeof action === "function") {
@@ -282,6 +304,10 @@ const ensureMenu = () => {
     menu.appendChild(createMenuItem("Model Explorer", "showModelExplorer", "icon-[lucide--compass]"));
     menu.appendChild(createMenuSeparator());
     menu.appendChild(createMenuItem("Import model", "showManualDownloadDialog", "icon-[lucide--plus]"));
+    menu.appendChild(createMenuItem("Download new model", "showManualDownloadDialog", "icon-[lucide--plus]"));
+    menu.appendChild(createMenuItem("Open download dashboard", "dashboard:start", "icon-[lucide--layout-dashboard]"));
+    menu.appendChild(createMenuItem("Stop download backend", "dashboard:stop", "icon-[lucide--square]"));
+    menu.appendChild(createMenuItem("Restart download backend", "dashboard:restart", "icon-[lucide--rotate-cw]"));
 
     document.body.appendChild(menu);
     menuElement = menu;

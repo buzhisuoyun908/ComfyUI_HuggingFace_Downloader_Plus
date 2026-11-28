@@ -1,3 +1,5 @@
+import { addRepositoryPicker } from "./repo_browser.js";
+import { toMirrorUrl, toMainUrl } from "./mirror_links.js";
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 import { showUnifiedImportModelDialog } from "./import_model_dialog.js";
@@ -836,7 +838,7 @@ app.registerExtension({
                 if (value.includes("://")) {
                     const parsed = new URL(value);
                     const host = String(parsed.hostname || "").toLowerCase();
-                    if (host && host !== "huggingface.co") {
+                    if (host && host !== "huggingface.co" && host !== "hf-mirror.com") {
                         return null;
                     }
                     pathText = parsed.pathname || "";
@@ -5390,6 +5392,19 @@ app.registerExtension({
                     folderPicker.input.addEventListener("input", onFolderEdited);
                     folderPicker.input.addEventListener("change", onFolderEdited);
                     rowInputs.push(rowData);
+                    addRepositoryPicker(controlsLine, urlInput, {
+                        originalUrl: m.url || "",
+                        onFile: downloadMode !== "folder" ? (file) => {
+                            rowData.filename = file.path.split("/").at(-1);
+                            rowData.nameEl.textContent = rowData.filename;
+                            rowData.urlInput.value = rowData.resolvedUrl = file.url;
+                            cb.checked = true;
+                        } : undefined,
+                        onFolder: downloadMode === "folder" ? (url) => {
+                            rowData.urlInput.value = rowData.resolvedUrl = url;
+                            cb.checked = true;
+                        } : undefined,
+                    });
 
                     if (downloadMode !== "folder" && Array.isArray(m.alternatives) && m.alternatives.length > 0) {
                         const altToggle = document.createElement("button");
@@ -5833,6 +5848,25 @@ app.registerExtension({
                 }
             };
 
+            if (rowInputs.length === 0) {
+                downloadBtn.disabled = true;
+            }
+
+            const mirrorLabel = document.createElement("label");
+            mirrorLabel.className = "flex items-center gap-2";
+            const mirrorCheckbox = document.createElement("input");
+            mirrorCheckbox.type = "checkbox";
+            mirrorCheckbox.setAttribute("aria-label", "Use mirror links");
+            const hfRows = rowInputs.filter((row) => /^https?:\/\/(huggingface\.co|hf-mirror\.com)(?=[:/?#]|$)/i.test(row.urlInput.value));
+            mirrorCheckbox.checked = hfRows.length > 0 && hfRows.every((row) => toMainUrl(row.urlInput.value) !== row.urlInput.value);
+            mirrorCheckbox.onchange = () => {
+                for (const row of rowInputs) {
+                    row.urlInput.value = mirrorCheckbox.checked ? toMirrorUrl(row.urlInput.value) : toMainUrl(row.urlInput.value);
+                    row.urlInput.dispatchEvent(new Event("input", { bubbles: true }));
+                }
+            };
+            mirrorLabel.append(mirrorCheckbox, document.createTextNode("Use mirror links"));
+            footer.appendChild(mirrorLabel);
             footer.appendChild(downloadBtn);
             panel.appendChild(footer);
 
